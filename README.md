@@ -638,7 +638,7 @@ A message is a summary plus:
 - `flag` is `red`, `orange`, `yellow`, `green`, `blue`, `purple` or `gray` when the message is flagged, otherwise `null`. A colour means something only on a flagged message.
 - `labels` lists the visible label mailboxes of a Gmail message, such as `INBOX`, sorted. It is `[]` for every other message.
 - `has_body` is false when Mail has no file for the message; `body` is then `null`.
-- `body` is the first `text/plain` part, or else the first `text/html` part converted to plain text. It is cut at 100 000 characters, with `body_truncated: true`.
+- `body` is the first `text/plain` part, or the first `text/html` part converted to plain text when there is no `text/plain` part or the HTML alternative holds more than twice as much text. Some senders put only a first line, or nothing, in the `text/plain` part. `body` is `null` when the message has no text part, for example an encrypted one. It is cut at 100 000 characters, with `body_truncated: true`.
 - `partial` is true when Mail holds only part of the message, such as the headers and the start of the body. `body` is then whatever could be recovered.
 - `attachments` lists names, content types and sizes in bytes; `name` is `null` when the message gives none. Attachment contents are never served.
 

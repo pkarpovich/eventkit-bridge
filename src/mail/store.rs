@@ -438,7 +438,7 @@ pub struct Message {
     pub summary: MessageSummary,
     /// The `Cc` recipients.
     pub cc: Vec<Address>,
-    /// The plain-text body; `None` when no file exists.
+    /// The body as plain text; `None` when no file exists or the message has no text part.
     pub body: Option<String>,
     /// Whether `body` was cut at [`emlx::BODY_CAP`] characters.
     pub body_truncated: bool,
@@ -892,7 +892,7 @@ impl MailReader<'_> {
         Ok(Some(Message {
             summary,
             cc,
-            body: Some(body),
+            body,
             body_truncated,
             partial,
             attachments,

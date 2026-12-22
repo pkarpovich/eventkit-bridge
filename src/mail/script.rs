@@ -35,7 +35,8 @@ pub const SCRIPT: &str = r#"on run argv
       move m to mailbox targetPath of acct
       set giveUp to (current date) + 5
       repeat
-        repeat with hit in (id of (messages of mailbox targetPath of acct whose message id is rfcId))
+        set hits to id of (messages of mailbox targetPath of acct whose message id is rfcId)
+        repeat with hit in hits
           if known does not contain (contents of hit) then return (contents of hit) as text
         end repeat
         if (current date) > giveUp then return ""
@@ -78,7 +79,8 @@ pub const MOVE_SCRIPT: &str = r#"on run argv
       move m to mailbox targetPath of acct
       set giveUp to (current date) + 5
       repeat
-        repeat with hit in (id of (messages of mailbox targetPath of acct whose message id is rfcId))
+        set hits to id of (messages of mailbox targetPath of acct whose message id is rfcId)
+        repeat with hit in hits
           if known does not contain (contents of hit) then return (contents of hit) as text
         end repeat
         if (current date) > giveUp then return ""
@@ -705,6 +707,14 @@ mod tests {
         let ScriptError::Timeout = err else {
             panic!("unexpected error: {err:?}");
         };
+    }
+
+    #[test]
+    fn scripts_loop_over_a_fetched_id_list() {
+        for script in [SCRIPT, MOVE_SCRIPT] {
+            assert!(script.contains("set hits to id of (messages of mailbox targetPath of acct whose message id is rfcId)\n        repeat with hit in hits\n"));
+            assert!(!script.contains("repeat with hit in ("));
+        }
     }
 
     #[test]
