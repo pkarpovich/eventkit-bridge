@@ -15,6 +15,7 @@ use eventkit_bridge::auth::{Authenticator, HttpJwksSource, Jwks};
 use eventkit_bridge::config::{AuthConfig, Config, MailAccount, MailConfig, Place};
 use eventkit_bridge::ekctl::{DEFAULT_TIMEOUT, Runner};
 use eventkit_bridge::executable::{self, Change, Identity, SWAP_POLL};
+use eventkit_bridge::health::HEALTH_INTERVAL;
 use eventkit_bridge::mail::script;
 use eventkit_bridge::remindctl;
 use eventkit_bridge::server::{self, App, Runners, SHUTDOWN_GRACE};
@@ -213,6 +214,12 @@ async fn daemon(
             app.announce_mail(ANNOUNCE_RETRY).await;
         })
     };
+    let health = {
+        let app = Arc::clone(&app);
+        tokio::spawn(async move {
+            app.run_health(HEALTH_INTERVAL).await;
+        })
+    };
     let result = server::serve(
         listener,
         app,
@@ -224,6 +231,7 @@ async fn daemon(
     .await;
     announcer.abort();
     mail_announcer.abort();
+    health.abort();
     refresher.abort();
     result.map_err(|err| format!("server failed: {err}"))?;
     tracing::info!("stopped");

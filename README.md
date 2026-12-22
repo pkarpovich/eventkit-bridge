@@ -781,17 +781,21 @@ Sending, replying, marking read, deleting mail, and moving a message to another 
 curl http://100.64.0.1:8790/healthz
 ```
 
+The bridge checks itself in the background: once at start, then 2 minutes after each check ends. `/healthz` returns the last result and does not wait for `ekctl` or `remindctl`; only a request that comes before the first result waits for it.
+
+A busy Mac can make `ekctl` miss its deadline, so one timeout does not change the answer. The bridge reports `timeout` when no check has passed for more than 10 minutes, or when the first check after a start times out. The age is wall-clock time, so it also counts the time the Mac was asleep. Any other failure is reported as soon as a check finds it.
+
 When the bridge can read every configured calendar, it answers `200`:
 
 ```json
-{"status":"ok","version":"0.10.0","calendars":2,"lists":1,"mail_accounts":2,"newest_message_age_s":95,"auth":{"jwks_keys":2,"jwks_age_s":3120}}
+{"status":"ok","version":"0.10.2","checked_age_s":45,"calendars":2,"lists":1,"mail_accounts":2,"newest_message_age_s":95,"auth":{"jwks_keys":2,"jwks_age_s":3120}}
 ```
 
-`calendars` is the number of readable calendars that exist. When reminder lists are configured, the check also runs `remindctl`, and `lists` is the number of readable lists that exist; without lists, `lists` is left out and `remindctl` is not run. Unlike a missing calendar, a configured list that no longer exists does not make the check degraded; it only lowers `lists`, so compare `lists` with the number of lists in your config.
+`checked_age_s` is how many seconds ago the check behind this answer started. `calendars` is the number of readable calendars that exist. When reminder lists are configured, the check also runs `remindctl`, and `lists` is the number of readable lists that exist; without lists, `lists` is left out and `remindctl` is not run. Unlike a missing calendar, a configured list that no longer exists does not make the check degraded; it only lowers `lists`, so compare `lists` with the number of lists in your config.
 
-When `[mail]` is present, the check also opens the mail store, checks that every table and column the bridge reads exists, and checks that every account in `[mail.accounts]` has mailboxes. `mail_accounts` is the number of configured accounts, and `newest_message_age_s` is how many seconds ago the newest visible message arrived, or `null` when there is none. A value that keeps growing means Mail stopped syncing. Without `[mail]`, both fields are left out.
+When `[mail]` is present, the check also opens the mail store, checks that every table and column the bridge reads exists, and checks that every account in `[mail.accounts]` has mailboxes. `mail_accounts` is the number of configured accounts, and `newest_message_age_s` is how many seconds before the check the newest visible message arrived, or `null` when there is none. A value that keeps growing means Mail stopped syncing. Without `[mail]`, both fields are left out.
 
-`auth.jwks_keys` is the number of usable keys the bridge holds, and `auth.jwks_age_s` is how many seconds ago they were fetched from the provider, or `null` when no keys are loaded. Keys loaded from `jwks-cache.json` keep the age of their original fetch. `/healthz` never needs a token.
+`auth.jwks_keys` is the number of usable keys the bridge holds, and `auth.jwks_age_s` is how many seconds ago they were fetched from the provider, or `null` when no keys are loaded. Keys loaded from `jwks-cache.json` keep the age of their original fetch. The keys are read on every request, not from the last check. `/healthz` never needs a token.
 
 Otherwise it answers `503`:
 
@@ -802,7 +806,7 @@ Otherwise it answers `503`:
 | `reason` | Meaning |
 | --- | --- |
 | `unconfigured` | `read_calendars` is empty. |
-| `timeout` | `ekctl` did not answer in time. |
+| `timeout` | `ekctl` or `remindctl` did not answer in time, and no check has passed for more than 10 minutes. |
 | `ekctl failed` | `ekctl` could not list calendars. This is how a missing or revoked Calendars permission shows up. |
 | `calendar missing` | A configured calendar id does not exist, or is not an event calendar. |
 | `reminders access missing` | Reminder lists are configured, but `remindctl status` reports no Reminders permission. |
@@ -826,7 +830,7 @@ Upgrading to 0.8.0 with an `[auth]` table: delete the `required` line from `[aut
 
 ## Logs
 
-The daemon logs to `~/Library/Logs/eventkit-bridge.log`. Each request produces one line with the method, the route template, the status, the duration and, when `ekctl` or `remindctl` ran, each subcommand with its exit code. A successful mail read also logs how many rows it returned, a junk request for a visible message logs the account name and the requested junk value, a flag request logs the account name and the colour or `off`, and a move request logs the account name, whatever the outcome. The line ends with `client=` and the token's `client_id` (or `sub`) once the token is valid, also when it is refused with `403` for a missing scope. A request refused with `401`, and `/healthz`, have no `client`:
+The daemon logs to `~/Library/Logs/eventkit-bridge.log`. Each request produces one line with the method, the route template, the status, the duration and, when `ekctl` or `remindctl` ran, each subcommand with its exit code. A successful mail read also logs how many rows it returned, a junk request for a visible message logs the account name and the requested junk value, a flag request logs the account name and the colour or `off`, and a move request logs the account name, whatever the outcome. The line ends with `client=` and the token's `client_id` (or `sub`) once the token is valid, also when it is refused with `403` for a missing scope. A request refused with `401`, and `/healthz`, have no `client`: Each background health check produces one line with its duration, and its reason when it failed.
 
 ```
 2026-10-05T09:12:40.881207Z  INFO eventkit_bridge::server: request method=PATCH route=/v1/events/{id} status=403 duration_ms=212 ekctl="show event=0" client=my-agent

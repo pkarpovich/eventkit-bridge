@@ -4,10 +4,10 @@ use std::time::Duration;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use crate::auth::Jwks;
@@ -18,8 +18,11 @@ use crate::policy::Policy;
 use crate::remindctl::{self, RemindctlError};
 use crate::reminders_model::RcStatus;
 
-/// How long one health result is reused.
-pub const HEALTH_TTL: Duration = Duration::from_secs(10);
+/// The pause between two background health checks.
+pub const HEALTH_INTERVAL: Duration = Duration::from_secs(120);
+
+/// How old a passed check may be before the bridge reports itself degraded.
+pub const HEALTH_MAX_AGE: Duration = Duration::from_secs(600);
 
 /// Why the bridge reports itself degraded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -27,7 +30,7 @@ pub enum DegradedReason {
     /// `read_calendars` is empty.
     #[serde(rename = "unconfigured")]
     Unconfigured,
-    /// `ekctl list calendars` ran past its deadline.
+    /// `ekctl` or `remindctl` ran past its deadline and no check passed within the allowed age.
     #[serde(rename = "timeout")]
     Timeout,
     /// `ekctl list calendars` failed, as it does without the calendar permission.
@@ -93,9 +96,22 @@ pub enum Health {
     Degraded(DegradedReason),
 }
 
-impl IntoResponse for Health {
+/// A health result as `/healthz` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    /// The result.
+    pub health: Health,
+    /// Seconds since the check behind `health` started.
+    pub checked_age_s: u64,
+}
+
+impl IntoResponse for Report {
     fn into_response(self) -> Response {
-        match self {
+        let Self {
+            health,
+            checked_age_s,
+        } = self;
+        match health {
             Health::Ok {
                 calendars,
                 lists,
@@ -105,6 +121,7 @@ impl IntoResponse for Health {
                 let mut body = json!({
                     "status": "ok",
                     "version": env!("CARGO_PKG_VERSION"),
+                    "checked_age_s": checked_age_s,
                     "calendars": calendars,
                 });
                 if let Some(lists) = lists {
@@ -149,45 +166,111 @@ pub struct Probe<'a> {
     pub auth: AuthStatus,
 }
 
-/// Runs `ekctl list calendars`, `remindctl status` and `list` when reminder lists are
-/// configured, and the mail store check when `[mail]` is present, at most once per TTL;
-/// concurrent callers wait for one check. The bearer-token keys are checked on every call.
+#[derive(Debug, Clone, Copy)]
+struct Checked {
+    at: DateTime<Utc>,
+    health: Health,
+}
+
+impl Checked {
+    fn report(self, max_age: Duration) -> Report {
+        let age = (Utc::now() - self.at).to_std().unwrap_or_default();
+        let health = match self.health {
+            Health::Ok { .. } if age > max_age => Health::Degraded(DegradedReason::Timeout),
+            health => health,
+        };
+        Report {
+            health,
+            checked_age_s: age.as_secs(),
+        }
+    }
+}
+
+/// Keeps the last result of `ekctl list calendars`, `remindctl status` and `list` when
+/// reminder lists are configured, and the mail store check when `[mail]` is present.
+/// Ages are wall-clock time, so a result from before the Mac slept is old after it wakes.
 #[derive(Debug)]
 pub struct HealthCheck {
     configured: bool,
-    ttl: Duration,
-    cache: Mutex<Option<(Instant, Health)>>,
+    max_age: Duration,
+    last: watch::Sender<Option<Checked>>,
+    running: Mutex<()>,
 }
 
 impl HealthCheck {
-    /// A check for `config` that reuses each result for `ttl`.
-    pub fn new(config: &Config, ttl: Duration) -> Self {
+    /// A check for `config` that trusts a passed check for `max_age`.
+    pub fn new(config: &Config, max_age: Duration) -> Self {
         Self {
             configured: !config.read_calendars.is_empty(),
-            ttl,
-            cache: Mutex::new(None),
+            max_age,
+            last: watch::Sender::new(None),
+            running: Mutex::new(()),
         }
     }
 
-    /// The current health, from the cache when it is fresh.
-    pub async fn check(&self, probe: Probe<'_>) -> Health {
+    /// The last result, without running anything. Only a call that comes before the first
+    /// result waits for a check. The bearer-token keys are checked on every call.
+    pub async fn check(&self, probe: Probe<'_>) -> Report {
         if !self.configured {
-            return Health::Degraded(DegradedReason::Unconfigured);
+            return Report {
+                health: Health::Degraded(DegradedReason::Unconfigured),
+                checked_age_s: 0,
+            };
         }
-        let health = self.cached(probe).await;
-        with_auth(health, probe.auth)
+        let checked = match self.last() {
+            Some(checked) => checked,
+            None => self.first(probe).await,
+        };
+        let Report {
+            health,
+            checked_age_s,
+        } = checked.report(self.max_age);
+        Report {
+            health: with_auth(health, probe.auth),
+            checked_age_s,
+        }
     }
 
-    async fn cached(&self, probe: Probe<'_>) -> Health {
-        let mut cache = self.cache.lock().await;
-        if let Some((checked_at, health)) = *cache
-            && checked_at.elapsed() < self.ttl
-        {
-            return health;
+    /// Runs a check and keeps its result. A timeout never replaces an earlier result.
+    pub async fn refresh(&self, probe: Probe<'_>) {
+        if !self.configured {
+            return;
         }
+        let _running = self.running.lock().await;
+        self.run(probe).await;
+    }
+
+    async fn first(&self, probe: Probe<'_>) -> Checked {
+        let _running = self.running.lock().await;
+        match self.last() {
+            Some(checked) => checked,
+            None => self.run(probe).await,
+        }
+    }
+
+    async fn run(&self, probe: Probe<'_>) -> Checked {
+        let at = Utc::now();
+        let started = Instant::now();
         let health = run_probe(probe).await;
-        *cache = Some((Instant::now(), health));
-        health
+        let duration_ms = started.elapsed().as_millis();
+        match health {
+            Health::Ok { .. } => tracing::info!(duration_ms, "health check passed"),
+            Health::Degraded(reason) => {
+                tracing::warn!(?reason, duration_ms, "health check failed");
+            }
+        }
+        if health == Health::Degraded(DegradedReason::Timeout)
+            && let Some(checked) = self.last()
+        {
+            return checked;
+        }
+        let checked = Checked { at, health };
+        self.last.send_replace(Some(checked));
+        checked
+    }
+
+    fn last(&self) -> Option<Checked> {
+        *self.last.borrow()
     }
 }
 
@@ -383,7 +466,7 @@ mod tests {
 
     async fn check_with(config: &Config, calendars: &Runner) -> Health {
         let reminders = absent_remindctl(calendars);
-        HealthCheck::new(config, HEALTH_TTL)
+        HealthCheck::new(config, HEALTH_MAX_AGE)
             .check(Probe {
                 calendars,
                 reminders: &reminders,
@@ -392,6 +475,7 @@ mod tests {
                 auth: KEYS,
             })
             .await
+            .health
     }
 
     async fn check(config: &Config, fake: &Fake) -> Health {
@@ -401,7 +485,7 @@ mod tests {
     async fn check_reminders(config: &Config, fake: &Fake) -> Health {
         let calendars = fake.runner();
         let reminders = fake.remindctl_runner(calendars.lock());
-        HealthCheck::new(config, HEALTH_TTL)
+        HealthCheck::new(config, HEALTH_MAX_AGE)
             .check(Probe {
                 calendars: &calendars,
                 reminders: &reminders,
@@ -410,6 +494,7 @@ mod tests {
                 auth: KEYS,
             })
             .await
+            .health
     }
 
     #[tokio::test]
@@ -554,7 +639,7 @@ mod tests {
         let calendars = calendars.runner();
         let failing = Fake::new("echo 'boom' >&2\nexit 1");
         let reminders = failing.remindctl_runner(StoreLock::default());
-        let health = HealthCheck::new(&config, HEALTH_TTL)
+        let health = HealthCheck::new(&config, HEALTH_MAX_AGE)
             .check(Probe {
                 calendars: &calendars,
                 reminders: &reminders,
@@ -562,7 +647,8 @@ mod tests {
                 mail: None,
                 auth: KEYS,
             })
-            .await;
+            .await
+            .health;
         assert_eq!(health, Health::Degraded(DegradedReason::RemindctlFailed));
         let slow = Fake::new("sleep 2");
         let reminders = remindctl::Runner::new(
@@ -570,7 +656,7 @@ mod tests {
             Duration::from_millis(200),
             StoreLock::default(),
         );
-        let health = HealthCheck::new(&config, HEALTH_TTL)
+        let health = HealthCheck::new(&config, HEALTH_MAX_AGE)
             .check(Probe {
                 calendars: &calendars,
                 reminders: &reminders,
@@ -578,7 +664,8 @@ mod tests {
                 mail: None,
                 auth: KEYS,
             })
-            .await;
+            .await
+            .health;
         assert_eq!(health, Health::Degraded(DegradedReason::Timeout));
     }
 
@@ -589,7 +676,7 @@ mod tests {
         let runner = fake.runner();
         let reminders = absent_remindctl(&runner);
         let policy = Policy::new(&config);
-        let health = HealthCheck::new(&config, HEALTH_TTL);
+        let health = HealthCheck::new(&config, HEALTH_MAX_AGE);
         for _ in 0..3 {
             let probe = Probe {
                 calendars: &runner,
@@ -599,7 +686,7 @@ mod tests {
                 auth: KEYS,
             };
             assert_eq!(
-                health.check(probe).await,
+                health.check(probe).await.health,
                 Health::Ok {
                     calendars: 1,
                     lists: None,
@@ -611,11 +698,16 @@ mod tests {
         assert_eq!(fake.log(), "call\n");
     }
 
-    #[tokio::test]
-    async fn expired_result_is_refreshed() {
+    fn failing_after_first(command: &str) -> Fake {
+        Fake::new(&format!(
+            "echo call >> \"$LOG\"\nif [ \"$(wc -l < \"$LOG\")\" -gt 1 ]; then {command}; fi\ncat '{}'",
+            fixture("list_calendars.json").display()
+        ))
+    }
+
+    async fn refreshed_twice(fake: &Fake, max_age: Duration) -> Report {
         let config = config(&[READ_ID], None);
-        let fake = counting("0");
-        let runner = fake.runner();
+        let runner = fake.runner_with_timeout(Duration::from_secs(1));
         let reminders = absent_remindctl(&runner);
         let policy = Policy::new(&config);
         let probe = Probe {
@@ -625,11 +717,93 @@ mod tests {
             mail: None,
             auth: KEYS,
         };
-        let health = HealthCheck::new(&config, Duration::from_millis(50));
-        health.check(probe).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        health.check(probe).await;
+        let health = HealthCheck::new(&config, max_age);
+        health.refresh(probe).await;
+        health.refresh(probe).await;
+        let report = health.check(probe).await;
         assert_eq!(fake.log(), "call\ncall\n");
+        report
+    }
+
+    #[tokio::test]
+    async fn one_timeout_keeps_the_passed_check_and_its_age() {
+        let fake = failing_after_first("sleep 3");
+        let Report {
+            health,
+            checked_age_s,
+        } = refreshed_twice(&fake, HEALTH_MAX_AGE).await;
+        assert_eq!(
+            health,
+            Health::Ok {
+                calendars: 1,
+                lists: None,
+                mail: None,
+                auth: KEYS,
+            }
+        );
+        assert!(checked_age_s >= 1, "{checked_age_s}");
+    }
+
+    #[tokio::test]
+    async fn timeouts_past_the_allowed_age_are_degraded() {
+        let fake = failing_after_first("sleep 3");
+        let report = refreshed_twice(&fake, Duration::from_millis(500)).await;
+        assert_eq!(report.health, Health::Degraded(DegradedReason::Timeout));
+    }
+
+    #[tokio::test]
+    async fn a_real_failure_replaces_the_passed_check_at_once() {
+        let fake = failing_after_first("exit 1");
+        let report = refreshed_twice(&fake, HEALTH_MAX_AGE).await;
+        assert_eq!(report.health, Health::Degraded(DegradedReason::EkctlFailed));
+    }
+
+    #[tokio::test]
+    async fn a_passed_check_replaces_a_first_timeout() {
+        let config = config(&[READ_ID], None);
+        let slow = counting("3");
+        let slow = slow.runner_with_timeout(Duration::from_millis(200));
+        let fast = Fake::printing("list_calendars.json");
+        let fast = fast.runner();
+        let reminders = absent_remindctl(&fast);
+        let policy = Policy::new(&config);
+        let health = HealthCheck::new(&config, HEALTH_MAX_AGE);
+        for (runner, passed) in [(&slow, false), (&fast, true)] {
+            let probe = Probe {
+                calendars: runner,
+                reminders: &reminders,
+                policy: &policy,
+                mail: None,
+                auth: KEYS,
+            };
+            health.refresh(probe).await;
+            let health = health.check(probe).await.health;
+            assert_eq!(matches!(health, Health::Ok { .. }), passed, "{health:?}");
+        }
+    }
+
+    #[test]
+    fn age_is_wall_clock_time() {
+        let passed = Health::Ok {
+            calendars: 1,
+            lists: None,
+            mail: None,
+            auth: KEYS,
+        };
+        let failed = Health::Degraded(DegradedReason::EkctlFailed);
+        let stale = Health::Degraded(DegradedReason::Timeout);
+        for (ago, health, expected) in [
+            (540, passed, passed),
+            (660, passed, stale),
+            (660, failed, failed),
+            (-60, passed, passed),
+        ] {
+            let checked = Checked {
+                at: Utc::now() - chrono::TimeDelta::seconds(ago),
+                health,
+            };
+            assert_eq!(checked.report(HEALTH_MAX_AGE).health, expected, "{ago}");
+        }
     }
 
     #[tokio::test]
@@ -648,7 +822,7 @@ mod tests {
             mail: Some(&store),
             auth: KEYS,
         };
-        let health = HealthCheck::new(&config, Duration::from_millis(50));
+        let health = HealthCheck::new(&config, HEALTH_MAX_AGE);
         let Health::Ok {
             calendars: 1,
             lists: None,
@@ -658,7 +832,7 @@ mod tests {
                     newest_message_age_s: Some(_),
                 }),
             auth: KEYS,
-        } = health.check(probe).await
+        } = health.check(probe).await.health
         else {
             panic!("mail status missing");
         };
@@ -673,15 +847,15 @@ mod tests {
             lists: None,
             mail: Some(_),
             auth: KEYS,
-        } = health.check(probe).await
+        } = health.check(probe).await.health
         else {
             panic!("cached result not reused");
         };
         assert_eq!(fake.log(), "call\n");
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        health.refresh(probe).await;
         assert_eq!(
-            health.check(probe).await,
+            health.check(probe).await.health,
             Health::Degraded(DegradedReason::MailNoAccess)
         );
         assert_eq!(fake.log(), "call\ncall\n");
@@ -697,7 +871,7 @@ mod tests {
         let mut mail = fixture.config();
         mail.root = Some(fixture.root.join("missing"));
         let store = Arc::new(MailStore::new(mail));
-        let health = HealthCheck::new(&config, HEALTH_TTL)
+        let health = HealthCheck::new(&config, HEALTH_MAX_AGE)
             .check(Probe {
                 calendars: &runner,
                 reminders: &reminders,
@@ -705,7 +879,8 @@ mod tests {
                 mail: Some(&store),
                 auth: KEYS,
             })
-            .await;
+            .await
+            .health;
         assert_eq!(health, Health::Degraded(DegradedReason::EkctlFailed));
     }
 
@@ -739,7 +914,7 @@ mod tests {
         let runner = Arc::new(fake.runner());
         let reminders = Arc::new(absent_remindctl(&runner));
         let policy = Arc::new(Policy::new(&config));
-        let health = Arc::new(HealthCheck::new(&config, HEALTH_TTL));
+        let health = Arc::new(HealthCheck::new(&config, HEALTH_MAX_AGE));
         let mut tasks = Vec::new();
         for _ in 0..4 {
             let runner = Arc::clone(&runner);
@@ -756,6 +931,7 @@ mod tests {
                         auth: KEYS,
                     })
                     .await
+                    .health
             }));
         }
         for task in tasks {
@@ -772,8 +948,15 @@ mod tests {
         assert_eq!(fake.log(), "call\n");
     }
 
+    fn report(health: Health) -> Report {
+        Report {
+            health,
+            checked_age_s: 7,
+        }
+    }
+
     async fn body(health: Health) -> serde_json::Value {
-        let response = health.into_response();
+        let response = report(health).into_response();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
@@ -782,7 +965,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_bodies() {
-        let response = Health::Degraded(DegradedReason::EkctlFailed).into_response();
+        let response = report(Health::Degraded(DegradedReason::EkctlFailed)).into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             serde_json::to_value(DegradedReason::CalendarMissing).unwrap(),
@@ -798,10 +981,10 @@ mod tests {
             mail: None,
             auth: KEYS,
         };
-        assert_eq!(ok.into_response().status(), StatusCode::OK);
+        assert_eq!(report(ok).into_response().status(), StatusCode::OK);
         assert_eq!(
             body(ok).await,
-            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "calendars": 1, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "checked_age_s": 7, "calendars": 1, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
         );
         assert_eq!(
             body(Health::Ok {
@@ -811,7 +994,7 @@ mod tests {
                 auth: KEYS,
             })
             .await,
-            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "calendars": 1, "lists": 3, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "checked_age_s": 7, "calendars": 1, "lists": 3, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
         );
         assert_eq!(
             body(Health::Ok {
@@ -824,7 +1007,7 @@ mod tests {
                 auth: KEYS,
             })
             .await,
-            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "calendars": 1, "mail_accounts": 2, "newest_message_age_s": 42, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "checked_age_s": 7, "calendars": 1, "mail_accounts": 2, "newest_message_age_s": 42, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
         );
         assert_eq!(
             body(Health::Ok {
@@ -837,7 +1020,7 @@ mod tests {
                 auth: KEYS,
             })
             .await,
-            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "calendars": 1, "mail_accounts": 1, "newest_message_age_s": null, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "checked_age_s": 7, "calendars": 1, "mail_accounts": 1, "newest_message_age_s": null, "auth": {"jwks_keys": 1, "jwks_age_s": 0}})
         );
     }
 
@@ -851,7 +1034,7 @@ mod tests {
     async fn check_auth(config: &Config, fake: &Fake, status: AuthStatus) -> Health {
         let runner = fake.runner();
         let reminders = absent_remindctl(&runner);
-        HealthCheck::new(config, HEALTH_TTL)
+        HealthCheck::new(config, HEALTH_MAX_AGE)
             .check(Probe {
                 calendars: &runner,
                 reminders: &reminders,
@@ -860,6 +1043,7 @@ mod tests {
                 auth: status,
             })
             .await
+            .health
     }
 
     #[tokio::test]
@@ -904,7 +1088,7 @@ mod tests {
         let runner = fake.runner();
         let reminders = absent_remindctl(&runner);
         let policy = Policy::new(&config);
-        let health = HealthCheck::new(&config, HEALTH_TTL);
+        let health = HealthCheck::new(&config, HEALTH_MAX_AGE);
         let probe = |status| Probe {
             calendars: &runner,
             reminders: &reminders,
@@ -913,8 +1097,8 @@ mod tests {
             auth: status,
         };
 
-        let first = health.check(probe(auth(0, None))).await;
-        let second = health.check(probe(auth(1, Some(0)))).await;
+        let first = health.check(probe(auth(0, None))).await.health;
+        let second = health.check(probe(auth(1, Some(0)))).await.health;
 
         assert_eq!(first, Health::Degraded(DegradedReason::AuthJwksUnavailable));
         assert_eq!(
@@ -947,7 +1131,7 @@ mod tests {
                 auth: auth(2, Some(3600)),
             })
             .await,
-            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "calendars": 1, "auth": {"jwks_keys": 2, "jwks_age_s": 3600}})
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "checked_age_s": 7, "calendars": 1, "auth": {"jwks_keys": 2, "jwks_age_s": 3600}})
         );
         assert_eq!(
             body(Health::Ok {
@@ -957,7 +1141,7 @@ mod tests {
                 auth: auth(1, None),
             })
             .await,
-            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "calendars": 1, "auth": {"jwks_keys": 1, "jwks_age_s": null}})
+            json!({"status": "ok", "version": env!("CARGO_PKG_VERSION"), "checked_age_s": 7, "calendars": 1, "auth": {"jwks_keys": 1, "jwks_age_s": null}})
         );
     }
 }
