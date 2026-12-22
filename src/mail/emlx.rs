@@ -11,6 +11,7 @@ use crate::mail::{MailboxPath, MessageId};
 /// The most body characters returned before the body is cut.
 pub const BODY_CAP: usize = 100_000;
 const HTML_WIDTH: usize = 1_000;
+const STUB_RATIO: usize = 2;
 const MBOX_SUFFIX: &str = ".mbox";
 const PARTITION_SIZE: i64 = 1_000;
 const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
@@ -81,8 +82,8 @@ pub enum EmlxError {
 /// The parts of a message the bridge serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Content {
-    /// The plain-text body, possibly cut at [`BODY_CAP`] characters; empty when the message has no text part.
-    pub body: String,
+    /// The body as plain text, possibly cut at [`BODY_CAP`] characters; `None` when the message has no text part.
+    pub body: Option<String>,
     /// Whether `body` was cut.
     pub body_truncated: bool,
     /// The attachments, without their contents.
@@ -189,25 +190,21 @@ pub fn parse(bytes: &[u8]) -> Result<Content, EmlxError> {
     let message = message_bytes(bytes)?;
     let Some(message) = MessageParser::default().parse(message) else {
         return Ok(Content {
-            body: String::new(),
+            body: None,
             body_truncated: false,
             attachments: Vec::new(),
         });
     };
 
-    let body_part = body_part(&message);
-    let body = match body_part.and_then(|index| part(&message, index)) {
-        Some(MessagePart {
-            body: PartType::Text(text),
-            ..
-        }) => text.to_string(),
-        Some(MessagePart {
-            body: PartType::Html(html),
-            ..
-        }) => html_to_text(html),
-        Some(_) | None => String::new(),
+    let body = body(&message);
+    let body_part = body.as_ref().map(|body| body.part);
+    let (body, body_truncated) = match body {
+        Some(body) => {
+            let (text, truncated) = cap(body.text);
+            (Some(text), truncated)
+        }
+        None => (None, false),
     };
-    let (body, body_truncated) = cap(body);
 
     let mut attachments = Vec::new();
     for index in &message.attachments {
@@ -231,45 +228,99 @@ pub fn parse(bytes: &[u8]) -> Result<Content, EmlxError> {
     })
 }
 
-fn body_part(message: &mail_parser::Message<'_>) -> Option<MessagePartId> {
+struct Body {
+    part: MessagePartId,
+    text: String,
+}
+
+fn body(message: &mail_parser::Message<'_>) -> Option<Body> {
+    let plain = plain_body(message);
+    let html = html_body(message);
+    match (plain, html) {
+        (Some(plain), Some(html)) => {
+            if is_stub(message, &plain, &html) {
+                return Some(html);
+            }
+            Some(plain)
+        }
+        (Some(body), None) | (None, Some(body)) => Some(body),
+        (None, None) => unnamed_body(message),
+    }
+}
+
+fn plain_body(message: &mail_parser::Message<'_>) -> Option<Body> {
     for index in &message.text_body {
         if let Some(MessagePart {
-            body: PartType::Text(_),
+            body: PartType::Text(text),
             ..
         }) = part(message, *index)
         {
-            return Some(*index);
+            return Some(Body {
+                part: *index,
+                text: text.to_string(),
+            });
         }
     }
+    None
+}
+
+fn html_body(message: &mail_parser::Message<'_>) -> Option<Body> {
     for index in &message.html_body {
         if let Some(MessagePart {
-            body: PartType::Html(_),
+            body: PartType::Html(html),
             ..
         }) = part(message, *index)
         {
-            return Some(*index);
+            return Some(Body {
+                part: *index,
+                text: html_to_text(html),
+            });
         }
     }
+    None
+}
+
+fn unnamed_body(message: &mail_parser::Message<'_>) -> Option<Body> {
     for index in &message.attachments {
         let Some(part) = part(message, *index) else {
             continue;
         };
-        if part.attachment_name().is_some() {
+        if part.attachment_name().is_some() || !is_body_type(part) {
             continue;
         }
-        match part.body {
-            PartType::Text(_) | PartType::Html(_) => {
-                if is_body_type(part) {
-                    return Some(*index);
-                }
-            }
+        let text = match &part.body {
+            PartType::Text(text) => text.to_string(),
+            PartType::Html(html) => html_to_text(html),
             PartType::Binary(_)
             | PartType::InlineBinary(_)
             | PartType::Message(_)
-            | PartType::Multipart(_) => {}
-        }
+            | PartType::Multipart(_) => continue,
+        };
+        return Some(Body { part: *index, text });
     }
     None
+}
+
+fn is_stub(message: &mail_parser::Message<'_>, plain: &Body, html: &Body) -> bool {
+    if message.html_body.contains(&plain.part) {
+        return false;
+    }
+    text_len(&html.text) > STUB_RATIO * text_len(&plain.text)
+}
+
+fn text_len(text: &str) -> usize {
+    let mut len = 0;
+    for word in text.split_whitespace() {
+        if word.contains("://") {
+            continue;
+        }
+        for c in word.chars() {
+            if c.is_alphanumeric() {
+                len += 1;
+            }
+        }
+    }
+    len
 }
 
 fn is_body_type(part: &MessagePart<'_>) -> bool {
@@ -467,7 +518,7 @@ mod tests {
             message.len()
         );
         let content = parse(bytes.as_bytes()).unwrap();
-        assert_eq!(content.body, "hello");
+        assert_eq!(text(&content), "hello");
         assert!(!content.body_truncated);
         assert!(content.attachments.is_empty());
     }
@@ -475,7 +526,7 @@ mod tests {
     #[test]
     fn parse_takes_what_there_is_when_the_length_overshoots() {
         let content = parse(b"9999\nSubject: hi\r\n\r\nhello").unwrap();
-        assert_eq!(content.body, "hello");
+        assert_eq!(text(&content), "hello");
     }
 
     #[test]
@@ -498,23 +549,75 @@ mod tests {
     fn parse_prefers_plain_text_over_html() {
         let message = fixture::alternative_message();
         let content = parse(&fixture::emlx_bytes(&message)).unwrap();
-        assert_eq!(content.body.trim(), "Plain version");
+        assert_eq!(text(&content).trim(), "Plain version");
+    }
+
+    fn text(content: &Content) -> &str {
+        content.body.as_deref().unwrap()
+    }
+
+    fn alternative(plain: &str, html: &str) -> String {
+        format!(
+            "Subject: Both\r\nContent-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n--alt\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n--alt\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n--alt--\r\n"
+        )
+    }
+
+    #[test]
+    fn parse_takes_html_when_the_plain_part_is_a_stub() {
+        let html = "<p>We watch card payments more closely.</p><p>Check your recent payments and block the card if one is not yours.</p>";
+        for plain in ["", " \r\n", "We watch card payments more closely."] {
+            let content = parse(&fixture::emlx_bytes(&alternative(plain, html))).unwrap();
+            assert!(
+                text(&content).contains("block the card"),
+                "{plain:?}: {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_takes_html_when_the_stub_is_in_a_signed_message() {
+        let message = "Subject: x\r\nContent-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=\"sig\"\r\n\r\n--sig\r\nContent-Type: multipart/alternative; boundary=\"alt\"\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nFirst line\r\n--alt\r\nContent-Type: text/html\r\n\r\n<p>First line</p><p>The rest of the message</p>\r\n--alt--\r\n--sig\r\nContent-Type: application/pkcs7-signature; name=\"smime.p7s\"\r\nContent-Disposition: attachment; filename=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--sig--\r\n";
+        let content = parse(&fixture::emlx_bytes(message)).unwrap();
+        assert!(
+            text(&content).contains("The rest of the message"),
+            "{content:?}"
+        );
+        assert_eq!(content.attachments.len(), 1);
+        assert_eq!(content.attachments[0].name.as_deref(), Some("smime.p7s"));
+    }
+
+    #[test]
+    fn parse_keeps_the_plain_part_when_html_only_adds_links_and_padding() {
+        let link = "https://shop.example/".to_owned() + &"a".repeat(400);
+        let padding = "&zwnj;&nbsp;&#847;".repeat(200);
+        let html =
+            format!("<p>{padding}</p><p>Your order has shipped</p><a href=\"{link}\">Track</a>");
+        let message = alternative("Your order has shipped", &html);
+        let content = parse(&fixture::emlx_bytes(&message)).unwrap();
+        assert_eq!(text(&content).trim(), "Your order has shipped");
+    }
+
+    #[test]
+    fn parse_keeps_a_short_plain_part_that_html_does_not_replace() {
+        let message = "Subject: x\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee below\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>A long page that was added to the message after the text</p>\r\n--b--\r\n";
+        let content = parse(&fixture::emlx_bytes(message)).unwrap();
+        assert_eq!(text(&content).trim(), "See below");
     }
 
     #[test]
     fn parse_converts_html_only_bodies() {
         let message = fixture::html_message();
         let content = parse(&fixture::emlx_bytes(&message)).unwrap();
-        assert!(content.body.contains("Big sale"), "{:?}", content.body);
-        assert!(content.body.contains("50%"), "{:?}", content.body);
-        assert!(!content.body.contains('<'), "{:?}", content.body);
+        assert!(text(&content).contains("Big sale"), "{:?}", content.body);
+        assert!(text(&content).contains("50%"), "{:?}", content.body);
+        assert!(!text(&content).contains('<'), "{:?}", content.body);
     }
 
     #[test]
     fn parse_lists_attachments_without_contents() {
         let message = fixture::multipart_message();
         let content = parse(&fixture::emlx_bytes(&message)).unwrap();
-        assert_eq!(content.body.trim(), fixture::CYRILLIC_BODY);
+        assert_eq!(text(&content).trim(), fixture::CYRILLIC_BODY);
         assert_eq!(
             content.attachments,
             vec![Attachment {
@@ -532,20 +635,20 @@ mod tests {
             format!("Subject: long\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}");
         let content = parse(&fixture::emlx_bytes(&message)).unwrap();
         assert!(content.body_truncated);
-        assert_eq!(content.body.chars().count(), BODY_CAP);
+        assert_eq!(text(&content).chars().count(), BODY_CAP);
 
         let body = "a".repeat(BODY_CAP);
         let message = format!("Subject: exact\r\n\r\n{body}");
         let content = parse(&fixture::emlx_bytes(&message)).unwrap();
         assert!(!content.body_truncated);
-        assert_eq!(content.body.chars().count(), BODY_CAP);
+        assert_eq!(text(&content).chars().count(), BODY_CAP);
     }
 
     #[test]
     fn parse_recovers_what_it_can_from_a_partial_message() {
         let content = parse(&fixture::emlx_bytes(fixture::PARTIAL_MESSAGE)).unwrap();
         assert!(
-            content.body.contains("The first lines"),
+            text(&content).contains("The first lines"),
             "{:?}",
             content.body
         );
@@ -556,7 +659,7 @@ mod tests {
     fn parse_keeps_unnamed_text_attachments_when_there_is_a_body() {
         let message = "Subject: x\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nBody\r\n--b\r\nContent-Type: text/csv\r\nContent-Disposition: attachment\r\n\r\na,b\r\n--b--\r\n";
         let content = parse(&fixture::emlx_bytes(message)).unwrap();
-        assert_eq!(content.body.trim(), "Body");
+        assert_eq!(text(&content).trim(), "Body");
         assert_eq!(content.attachments.len(), 1);
         assert_eq!(content.attachments[0].name, None);
         assert_eq!(content.attachments[0].content_type, "text/csv");
@@ -566,7 +669,7 @@ mod tests {
     fn parse_lists_an_unnamed_calendar_part_instead_of_using_it_as_the_body() {
         let message = "Subject: x\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/calendar; method=REQUEST\r\nContent-Disposition: attachment\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n--b--\r\n";
         let content = parse(&fixture::emlx_bytes(message)).unwrap();
-        assert_eq!(content.body, "");
+        assert_eq!(content.body, None);
         assert_eq!(content.attachments.len(), 1);
         assert_eq!(content.attachments[0].name, None);
         assert_eq!(content.attachments[0].content_type, "text/calendar");
@@ -576,16 +679,16 @@ mod tests {
     fn parse_lists_a_lone_calendar_part_instead_of_using_it_as_the_body() {
         let message = "Subject: x\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
         let content = parse(&fixture::emlx_bytes(message)).unwrap();
-        assert_eq!(content.body, "");
+        assert_eq!(content.body, None);
         assert_eq!(content.attachments.len(), 1);
         assert_eq!(content.attachments[0].content_type, "text/calendar");
     }
 
     #[test]
-    fn parse_of_a_message_without_text_has_an_empty_body() {
+    fn parse_of_a_message_without_text_has_no_body() {
         let message = "Subject: x\r\nContent-Type: image/png; name=a.png\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=";
         let content = parse(&fixture::emlx_bytes(message)).unwrap();
-        assert_eq!(content.body, "");
+        assert_eq!(content.body, None);
     }
 
     #[test]
