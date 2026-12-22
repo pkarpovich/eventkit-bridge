@@ -24,7 +24,7 @@ use tokio::time::{self, Instant};
 use crate::auth::{AuthError, Authenticator, EXEMPT_ROUTE, Principal};
 use crate::config::{AccountName, Config, HostName, Place};
 use crate::ekctl::{self, EkctlError};
-use crate::health::{AuthStatus, HEALTH_TTL, HealthCheck, Probe};
+use crate::health::{AuthStatus, HEALTH_MAX_AGE, HealthCheck, Probe};
 use crate::mail::emlx::EmlxError;
 use crate::mail::script::{self, FlagWrite, JunkMove, JunkStatus, MailMove, Moved, ScriptError};
 use crate::mail::store::{
@@ -163,7 +163,7 @@ impl App {
             reminders,
             policy: Policy::new(config),
             places: config.places.clone(),
-            health: HealthCheck::new(config, HEALTH_TTL),
+            health: HealthCheck::new(config, HEALTH_MAX_AGE),
             hosts: KnownHosts {
                 ip: config.listen.ip(),
                 names: config.hosts.clone(),
@@ -174,6 +174,24 @@ impl App {
                 .map(|mail| Arc::new(MailStore::new(mail))),
             mail_script,
             auth,
+        }
+    }
+
+    /// Runs the health check now and then again `interval` after each run ends, forever.
+    pub async fn run_health(&self, interval: Duration) {
+        loop {
+            self.health.refresh(self.probe()).await;
+            time::sleep(interval).await;
+        }
+    }
+
+    fn probe(&self) -> Probe<'_> {
+        Probe {
+            calendars: &self.runner,
+            reminders: &self.reminders,
+            policy: &self.policy,
+            mail: self.mail.as_ref(),
+            auth: AuthStatus::of(self.auth.jwks()),
         }
     }
 
@@ -685,16 +703,7 @@ fn reminder_id(id: &str) -> Result<ReminderId, ApiError> {
 }
 
 async fn healthz(State(app): Shared) -> Response {
-    app.health
-        .check(Probe {
-            calendars: &app.runner,
-            reminders: &app.reminders,
-            policy: &app.policy,
-            mail: app.mail.as_ref(),
-            auth: AuthStatus::of(app.auth.jwks()),
-        })
-        .await
-        .into_response()
+    app.health.check(app.probe()).await.into_response()
 }
 
 async fn list_calendars(State(app): Shared) -> Result<Response, ApiError> {
@@ -1416,7 +1425,9 @@ mod tests {
     }
 
     fn without_auth_keys(mut body: Value) -> (Value, u64) {
-        let auth = body.as_object_mut().unwrap().remove("auth").unwrap();
+        let fields = body.as_object_mut().unwrap();
+        let auth = fields.remove("auth").unwrap();
+        assert!(fields.remove("checked_age_s").unwrap().is_u64());
         (body, auth["jwks_keys"].as_u64().unwrap())
     }
 
@@ -2344,6 +2355,26 @@ esac"#,
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reason}");
             assert_eq!(body, json!({"status": "degraded", "reason": reason}));
         }
+    }
+
+    #[tokio::test]
+    async fn healthz_answers_while_a_background_check_runs() {
+        let fake = Fake::new(&format!(
+            "echo call >> \"$LOG\"\n[ \"$(wc -l < \"$LOG\")\" -gt 1 ] && sleep 5\ncat '{}'",
+            fixture("list_calendars.json").display()
+        ));
+        let app = App::new(&configured(), runners(fake.runner()), test_auth());
+        let app = Arc::new(app);
+        let background = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move { app.run_health(Duration::from_millis(1)).await })
+        };
+        while fake.log().lines().count() < 2 {
+            time::sleep(Duration::from_millis(10)).await;
+        }
+        let answer = time::timeout(Duration::from_secs(1), healthz(State(app))).await;
+        background.abort();
+        assert_eq!(answer.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
